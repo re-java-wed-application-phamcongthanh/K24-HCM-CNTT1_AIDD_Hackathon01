@@ -5,33 +5,42 @@ import com.fitslot.exception.ApiException;
 import com.fitslot.model.Booking;
 import com.fitslot.model.BookingStatus;
 import com.fitslot.model.ClassCategory;
+import com.fitslot.model.RescheduleLog;
 import com.fitslot.model.Trainer;
 import com.fitslot.repository.BookingRepository;
+import com.fitslot.repository.RescheduleLogRepository;
 import com.fitslot.repository.TrainerRepository;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.format.DateTimeParseException;
 import java.util.List;
+import java.util.Map;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 @Service
 public class BookingService {
   public static final LocalTime OPENING_TIME = LocalTime.of(6, 0);
   public static final LocalTime CLOSING_TIME = LocalTime.of(22, 0);
+  public static final int MAX_RESCHEDULE_COUNT = 2;
+  public static final int MAX_RESCHEDULE_DAYS_LATER = 7;
   private static final List<BookingStatus> ACTIVE_STATUSES = List.of(BookingStatus.BOOKED, BookingStatus.CHECKED_IN);
 
   private final BookingRepository bookingRepository;
   private final TrainerRepository trainerRepository;
+  private final RescheduleLogRepository rescheduleLogRepository;
   private final String configuredToday;
 
   public BookingService(
       BookingRepository bookingRepository,
       TrainerRepository trainerRepository,
+      RescheduleLogRepository rescheduleLogRepository,
       @Value("${fitslot.today:2026-12-22}") String configuredToday) {
     this.bookingRepository = bookingRepository;
     this.trainerRepository = trainerRepository;
+    this.rescheduleLogRepository = rescheduleLogRepository;
     this.configuredToday = configuredToday;
   }
 
@@ -73,6 +82,19 @@ public class BookingService {
   /** Each session runs from its start (included) to its end (excluded): 08:00-09:00 and 09:00-10:00 do not overlap. */
   public static boolean timesOverlap(LocalTime startA, LocalTime endA, LocalTime startB, LocalTime endB) {
     return startA.isBefore(endB) && startB.isBefore(endA);
+  }
+
+  /** Reschedule fee percent by NEW start time: < 12:00 -> 10%, 12:00..16:59 -> 20%, >= 17:00 -> 30%. */
+  public static int reschedulePercent(LocalTime newStartTime) {
+    if (newStartTime.isBefore(LocalTime.of(12, 0))) return 10;
+    if (newStartTime.isBefore(LocalTime.of(17, 0))) return 20;
+    return 30;
+  }
+
+  /** Round VND amount to nearest 1,000 (500+ rounds up, <500 rounds down). */
+  public static int roundToThousand(double amount) {
+    long roundedVnd = Math.round(amount);
+    return (int) (((roundedVnd + 500) / 1000) * 1000);
   }
 
   public List<Trainer> listTrainers() {
@@ -125,6 +147,73 @@ public class BookingService {
     }
     booking.setStatus(BookingStatus.CHECKED_IN);
     return bookingRepository.save(booking);
+  }
+
+  public Map<String, Object> getBookingDetail(Long bookingId) {
+    Booking booking = findBooking(bookingId);
+    List<RescheduleLog> history = rescheduleLogRepository.findByBookingIdOrderByIdAsc(bookingId);
+    return Map.of("booking", booking, "history", history);
+  }
+
+  @Transactional
+  public Map<String, Object> rescheduleBooking(Long bookingId, String rawNewDate, String rawNewStartTime) {
+    Booking booking = findBooking(bookingId);
+    if (booking.getStatus() != BookingStatus.BOOKED) {
+      throw new ApiException(HttpStatus.CONFLICT, "Only BOOKED sessions can be rescheduled");
+    }
+    LocalDate today = getToday();
+    if (!booking.getSessionDate().isAfter(today)) {
+      throw new ApiException(HttpStatus.CONFLICT, "Reschedule must be at least 1 day before the session");
+    }
+    LocalDate newDate = parseStrictDate(rawNewDate, "newDate");
+    if (!newDate.isAfter(today)) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "newDate must be after today");
+    }
+    if (newDate.isAfter(booking.getSessionDate().plusDays(MAX_RESCHEDULE_DAYS_LATER))) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "newDate must be at most 7 days after the current session date");
+    }
+    Trainer trainer = booking.getTrainer();
+    LocalTime newStartTime = parseStartTime(rawNewStartTime, "newStartTime", trainer.getSessionMinutes());
+    if (newDate.equals(booking.getSessionDate()) && newStartTime.equals(booking.getStartTime())) {
+      throw new ApiException(HttpStatus.BAD_REQUEST, "The new date and time are the same as the current ones");
+    }
+    if (booking.getRescheduleCount() >= MAX_RESCHEDULE_COUNT) {
+      throw new ApiException(HttpStatus.CONFLICT, "Maximum reschedule limit (2) reached");
+    }
+
+    LocalTime newEndTime = newStartTime.plusMinutes(trainer.getSessionMinutes());
+    boolean trainerBusy = bookingRepository
+        .findByTrainerIdAndSessionDateAndStatusIn(trainer.getId(), newDate, ACTIVE_STATUSES)
+        .stream()
+        .filter(other -> !other.getId().equals(booking.getId()))
+        .anyMatch(other -> timesOverlap(newStartTime, newEndTime, other.getStartTime(), other.getEndTime()));
+    if (trainerBusy) {
+      throw new ApiException(HttpStatus.CONFLICT, "The trainer already has a session at the new time");
+    }
+
+    int percent = reschedulePercent(newStartTime);
+    int fee = roundToThousand(booking.getPrice() * (percent / 100.0));
+    LocalDate oldDate = booking.getSessionDate();
+    LocalTime oldStartTime = booking.getStartTime();
+
+    booking.setSessionDate(newDate);
+    booking.setStartTime(newStartTime);
+    booking.setRescheduleCount(booking.getRescheduleCount() + 1);
+    booking.setRescheduleFee(booking.getRescheduleFee() + fee);
+    Booking saved = bookingRepository.save(booking);
+
+    RescheduleLog log = new RescheduleLog();
+    log.setBookingId(bookingId);
+    log.setOldDate(oldDate);
+    log.setOldStartTime(oldStartTime);
+    log.setNewDate(newDate);
+    log.setNewStartTime(newStartTime);
+    log.setFee(fee);
+    log.setCreatedAt(today);
+    rescheduleLogRepository.save(log);
+
+    List<RescheduleLog> history = rescheduleLogRepository.findByBookingIdOrderByIdAsc(bookingId);
+    return Map.of("booking", saved, "fee", fee, "history", history);
   }
 
   private boolean trainerIsBusy(Trainer trainer, LocalDate date, LocalTime start) {
