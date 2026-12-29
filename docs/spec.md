@@ -89,3 +89,4 @@
 - Không sửa `FITSLOT_TODAY` mặc định (`2026-12-22`) hay `sample-agent.diff`.
 - Không sửa logic cốt lõi tạo mới `POST /api/bookings` và `GET /api/trainers` ngoài việc giữ tương thích.
 - Không thêm chức năng thanh toán online, gửi email/SMS, hoặc xoá cứng buổi tập khỏi CSDL.
+

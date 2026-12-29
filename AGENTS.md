@@ -23,3 +23,4 @@
 - After frontend changes: run `npm run build` in `fitslot-booking/frontend/` and verify zero console errors in browser.
 - Never commit `.env`, `backend/build/`, `backend/.gradle/`, `frontend/node_modules/`, `frontend/dist/`, or external exam files.
 - Never modify `sample-agent.diff` or `database/init.sql` (unless explicitly required, keep `init.sql` compatible; new tables like `reschedule_logs` are created via JPA `ddl-auto=update` and/or `init.sql` if needed—note: keep `init.sql` untouched so grading with a custom `init.sql` works seamlessly with JPA `ddl-auto=update`!).
+

@@ -38,3 +38,4 @@
 ## Bước 5: Hoàn thiện `submission.md` & kiểm tra cuối
 - Ghi đầy đủ bằng chứng chạy thật (4.1, 4.2, 4.3), bảng phản biện `sample-agent.diff` (4.4), `git log --oneline`, `git diff --stat`, `git status`, `npm run build`.
 - Commit 6: `docs: complete submission evidence and agent diff review`.
+
